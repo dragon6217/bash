@@ -1,0 +1,174 @@
+function vv() {
+    # --- [1. 레이아웃 및 초기화] ---
+    local PAGE_SIZE=8        # 유저님이 설정하신 n=8
+    local UI_HEIGHT=$((PAGE_SIZE + 6))
+    local MOVE_UP=$((UI_HEIGHT - 1))
+    local PAD_SIZE=$((PAGE_SIZE - 1))
+    
+    local filter=""
+    local window_start=$PAD_SIZE
+    local cursor_idx=$PAD_SIZE
+    local sticky_anchor=0    
+    
+    local -a ALL_LINES=()
+    local -a CLEAN_NAMES=()
+    local -a MATCHED_IDX=()
+
+    local ESC_RESET="\e[0m"
+    local ESC_BROWN="\e[38;5;137m"
+    local ESC_TIME="\e[38;5;145m"
+    local ESC_HL_MATCH="\e[1;33m"  # 필터 하이라이트 (밝은 노란색)
+    local ESC_CURSOR="\e[1;36m"    # 커서 강조 (청록색)
+
+    # Ctrl+C 종료 처리
+    trap 'tput cnorm; tput rmam; echo -e "\n${ESC_TIME}[vv 종료]${ESC_RESET}"; return' SIGINT
+
+    function _vv_load_data() {
+        mapfile -t ALL_LINES < <(ls -alF --color=always | tail -n +2)
+        CLEAN_NAMES=()
+        for line in "${ALL_LINES[@]}"; do
+            # 색상 코드를 제거한 순수 파일명 추출 (필터링 및 하이라이트용)
+            local name=$(echo "$line" | sed -r 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\x1b\(B//g' | sed -r 's/^([^ ]+ +){8}//' | sed 's/ -> .*//' | sed 's/[$*@%|=/]$//')
+            CLEAN_NAMES+=("$name")
+        done
+    }
+
+    function _get_valid_frames() {
+        local N=$1
+        local L=$((N + 2 * PAD_SIZE))
+        VALID_FRAMES=()
+        local phase=$(( window_start % PAGE_SIZE ))
+        for (( i=phase; i<L; i+=PAGE_SIZE )); do
+            local has_file=0
+            for (( j=0; j<PAGE_SIZE; j++ )); do
+                local idx=$(( i + j ))
+                [[ $idx -ge $PAD_SIZE && $idx -lt $((PAD_SIZE + N)) ]] && { has_file=1; break; }
+            done
+            [[ $has_file -eq 1 ]] && VALID_FRAMES+=($i)
+        done
+    }
+
+    function _vv_render() {
+        local mode=$1
+        local width=$(tput cols)
+        local SEP=$(printf '%*s' "$width" | tr ' ' '=')
+        local DASH=$(printf '%*s' "$width" | tr ' ' '-')
+        local out=""
+
+        MATCHED_IDX=()
+        for i in "${!CLEAN_NAMES[@]}"; do
+            [[ -z "$filter" || "${CLEAN_NAMES[$i]}" == *"$filter"* ]] && MATCHED_IDX+=($i)
+        done
+        local N=${#MATCHED_IDX[@]}
+
+        if [[ "$mode" == "update" ]]; then out+="\033[${MOVE_UP}A"; else
+            for i in $(seq 1 $UI_HEIGHT); do echo ""; done; out+="\033[${MOVE_UP}A"; fi
+
+        out+="\r\033[K${ESC_BROWN}${SEP:0:$width}${ESC_RESET}\n"
+        out+="\r\033[K${ESC_TIME}$(date +%H:%M:%S)${ESC_RESET} ${ESC_BROWN}[${ESC_RESET}${PWD:0:$((width-20))}${ESC_BROWN}]\e[0m\n"
+        out+="\r\033[K${ESC_BROWN}${SEP:0:$width}${ESC_RESET}\n"
+
+        for i in $(seq 0 $((PAGE_SIZE-1))); do
+            local r_idx=$(( window_start + i ))
+            out+="\r\033[K" # 행 지우기
+            local cursor="  "
+            [[ $r_idx -eq $cursor_idx ]] && cursor="${ESC_CURSOR}> ${ESC_RESET}"
+
+            if [[ $r_idx -ge $PAD_SIZE && $r_idx -lt $((PAD_SIZE + N)) ]]; then
+                local m_idx=${MATCHED_IDX[$((r_idx - PAD_SIZE))]}
+                local line="${ALL_LINES[$m_idx]}"
+                local name="${CLEAN_NAMES[$m_idx]}"
+                
+                # [하이라이트 수술] 필터가 존재하면 해당 부분만 노란색으로 교체
+                if [[ -n "$filter" ]]; then
+                    local hl_name="${name//$filter/${ESC_HL_MATCH}${filter}${ESC_RESET}}"
+                    # ls 결과물(line) 내부의 파일명(name)을 하이라이트된 이름으로 교체
+                    line="${line/$name/$hl_name}"
+                fi
+                # 색상 파괴 방지를 위해 슬라이싱 대신 자동 줄바꿈 금지(smam) 활용
+                out+="${cursor}${line}\n"
+            else
+                out+="${cursor}\n"
+            fi
+        done
+
+        out+="\r\033[K${ESC_BROWN}${DASH:0:$width}${ESC_RESET}\n"
+        out+="\r\033[K\e[1;36m[${N==0?0:cursor_idx-PAD_SIZE+1}/${N}] (Anchor: $sticky_anchor)\e[0m\n"
+        out+="\r\033[K >> Input: ${filter}"
+        echo -ne "$out"
+    }
+
+    _vv_load_data; tput civis; tput rmam; _vv_render "init"
+
+    while true; do
+        local N=${#MATCHED_IDX[@]}
+        local L=$((N + 2 * PAD_SIZE))
+
+        IFS= read -rsn1 key
+        case "$key" in
+            $'\e') read -rsn2 -t 0.05 next_keys
+                case "$next_keys" in
+                    "[A") # Up
+                        local target=$(( cursor_idx - 1 ))
+                        if [[ $target -ge $PAD_SIZE && $target -lt $((PAD_SIZE + N)) ]]; then
+                            [[ $target -ge $window_start ]] && cursor_idx=$target || { cursor_idx=$target; window_start=$(( window_start - 1 )); }
+                        elif [[ $window_start -gt 0 ]]; then window_start=$(( window_start - 1 )); fi
+                        sticky_anchor=$(( cursor_idx - window_start )) ;;
+                    "[B") # Down
+                        local target=$(( cursor_idx + 1 ))
+                        if [[ $target -ge $PAD_SIZE && $target -lt $((PAD_SIZE + N)) ]]; then
+                            [[ $target -lt $((window_start + PAGE_SIZE)) ]] && cursor_idx=$target || { cursor_idx=$target; window_start=$(( window_start + 1 )); }
+                        elif [[ $((window_start + PAGE_SIZE)) -lt $L ]]; then window_start=$(( window_start + 1 )); fi
+                        sticky_anchor=$(( cursor_idx - window_start )) ;;
+                    "[C"|"[D") # Left/Right (Warp)
+                        _get_valid_frames $N
+                        local num_f=${#VALID_FRAMES[@]}
+                        if [[ $num_f -gt 1 ]]; then
+                            local current_f_idx=0
+                            for i in "${!VALID_FRAMES[@]}"; do [[ ${VALID_FRAMES[$i]} -eq $window_start ]] && current_f_idx=$i; done
+                            [[ "$next_keys" == "[C" ]] && current_f_idx=$(( (current_f_idx + 1) % num_f )) || current_f_idx=$(( (current_f_idx - 1 + num_f) % num_f ))
+                            window_start=${VALID_FRAMES[$current_f_idx]}
+                            local temp_cursor=$(( window_start + sticky_anchor ))
+                            if [[ $temp_cursor -lt $PAD_SIZE || $temp_cursor -ge $((PAD_SIZE + N)) ]]; then
+                                local min_dist=999
+                                for (( i=0; i<PAGE_SIZE; i++ )); do
+                                    local check=$(( window_start + i ))
+                                    if [[ $check -ge $PAD_SIZE && $check -lt $((PAD_SIZE + N)) ]]; then
+                                        local dist=$(( i > sticky_anchor ? i - sticky_anchor : sticky_anchor - i ))
+                                        [[ $dist -lt $min_dist ]] && { min_dist=$dist; temp_cursor=$check; }
+                                    fi
+                                done
+                            fi
+                            cursor_idx=$temp_cursor
+                        fi ;;
+                esac ;;
+            $'\t') # --- [LCP 탭 완성 수술] ---
+                if [[ $N -gt 0 ]]; then
+                    local first="${CLEAN_NAMES[${MATCHED_IDX[0]}]}"
+                    local common=""
+                    for ((i=0; i<${#first}; i++)); do
+                        local char="${first:i:1}"
+                        for idx in "${MATCHED_IDX[@]}"; do
+                            if [[ "${CLEAN_NAMES[$idx]:i:1}" != "$char" ]]; then break 2; fi
+                        done
+                        common+="$char"
+                    done
+                    filter="$common"
+                fi ;;
+            $'\177'|$'\010') filter="${filter%?}"; window_start=$PAD_SIZE; cursor_idx=$PAD_SIZE; sticky_anchor=0 ;;
+            "") # Enter
+                local f_idx=$(( cursor_idx - PAD_SIZE ))
+                if [[ $f_idx -ge 0 && $f_idx -lt $N ]]; then
+                    local target="${CLEAN_NAMES[${MATCHED_IDX[$f_idx]}]}"
+                    if [[ -d "$target" || -L "$target" ]]; then
+                        cd -P "$target"; filter=""; window_start=$PAD_SIZE; cursor_idx=$PAD_SIZE; sticky_anchor=0; _vv_load_data
+                    elif [[ -e "$target" ]]; then
+                        tput cnorm; tput smam; vim "$target"; tput civis; tput rmam; _vv_load_data
+                    fi
+                fi ;;
+            $'\022') _vv_load_data ;;
+            *) filter+="$key"; window_start=$PAD_SIZE; cursor_idx=$PAD_SIZE; sticky_anchor=0 ;;
+        esac
+        _vv_render "update"
+    done
+}

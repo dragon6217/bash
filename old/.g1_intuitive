@@ -1,0 +1,142 @@
+function vv() {
+    # --- [1. 가변 레이아웃 설정] ---
+    local PAGE_SIZE=5        # 유저님이 원하는 줄 수 (n)
+    local UI_HEIGHT=$((PAGE_SIZE + 6))
+    local MOVE_UP=$((UI_HEIGHT - 1))
+    
+    local filter=""
+    local window_start=1     # 표 모델의 '행(Row)' 시작 인덱스
+    local sticky_anchor=0    # 표 모델의 '열(Column)' 내 위치 (0 ~ n-1)
+    
+    local -a ALL_LINES=()
+    local -a CLEAN_NAMES=()
+    local -a MATCHED_IDX=()
+
+    local ESC_RESET="\e[0m"
+    local ESC_BROWN="\e[38;5;137m"
+    local ESC_TIME="\e[38;5;145m"
+    local ESC_HIGHLIGHT="\e[1;33m"
+
+    function _vv_load_data() {
+        mapfile -t ALL_LINES < <(ls -alF --color=always | tail -n +2)
+        CLEAN_NAMES=()
+        for line in "${ALL_LINES[@]}"; do
+            local name=$(echo "$line" | sed -r 's/\x1b\[[0-9;]*[a-zA-Z]//g; s/\x1b\(B//g' | sed -r 's/^([^ ]+ +){8}//' | sed 's/ -> .*//' | sed 's/[$*@%|=/]$//')
+            CLEAN_NAMES+=("$name")
+        done
+    }
+
+    function _vv_render() {
+        local mode=$1
+        local width=$(tput cols)
+        local SEP=$(printf '%*s' "$width" | tr ' ' '=')
+        local DASH=$(printf '%*s' "$width" | tr ' ' '-')
+        local out=""
+
+        MATCHED_IDX=()
+        for i in "${!CLEAN_NAMES[@]}"; do
+            [[ -z "$filter" || "${CLEAN_NAMES[$i]}" == *"$filter"* ]] && MATCHED_IDX+=($i)
+        done
+        local N=${#MATCHED_IDX[@]}
+        
+        # [표 모델 핵심] V_TOTAL 계산 (N을 담는 최소 n의 배수)
+        local V_TOTAL=$(( ((N + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE ))
+        [[ $V_TOTAL -lt PAGE_SIZE ]] && V_TOTAL=$PAGE_SIZE
+        # N=3, n=3 이면 V_TOTAL=3 / N=5, n=3 이면 V_TOTAL=6
+
+        if [[ "$mode" == "update" ]]; then out+="\033[${MOVE_UP}A"; else
+            for i in $(seq 1 $UI_HEIGHT); do echo ""; done; out+="\033[${MOVE_UP}A"; fi
+
+        out+="\r\033[K${ESC_BROWN}${SEP:0:$width}${ESC_RESET}\n"
+        out+="\r\033[K${ESC_TIME}$(date +%H:%M:%S)${ESC_RESET} ${ESC_BROWN}[${ESC_RESET}${PWD:0:$((width-20))}${ESC_BROWN}]\e[0m\n"
+        out+="\r\033[K${ESC_BROWN}${SEP:0:$width}${ESC_RESET}\n"
+
+        # 현재 커서가 가리키는 실제 파일 인덱스 계산
+        local current_v_idx=$(( ((window_start + sticky_anchor - 1) % V_TOTAL) + 1 ))
+
+        for i in $(seq 0 $((PAGE_SIZE-1))); do
+            local v_idx=$(( ((window_start + i - 1) % V_TOTAL) + 1 ))
+            out+="\r\033[K"
+            local cursor="  "
+            [[ $v_idx -eq $current_v_idx ]] && cursor="${ESC_HIGHLIGHT}> ${ESC_RESET}"
+
+            if [[ $v_idx -le $N && $N -gt 0 ]]; then
+                out+="${cursor}${ALL_LINES[${MATCHED_IDX[$((v_idx-1))]}]::width-2}\n"
+            else
+                out+="${cursor}\n" # 빈칸 출력
+            fi
+        done
+
+        out+="\r\033[K${ESC_BROWN}${DASH:0:$width}${ESC_RESET}\n"
+        out+="\r\033[K\e[1;36m[Found: $N] (Table Rows: $V_TOTAL)\e[0m\n"
+        out+="\r\033[K >> Input: ${filter:0:$((width-12))}"
+        echo -ne "$out"
+    }
+
+    _vv_load_data; tput civis; _vv_render "init"
+
+    while true; do
+        local N=${#MATCHED_IDX[@]}
+        local V_TOTAL=$(( ((N + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE ))
+        [[ $V_TOTAL -lt PAGE_SIZE ]] && V_TOTAL=$PAGE_SIZE
+
+        IFS= read -rsn1 key
+        case "$key" in
+            $'\e') read -rsn2 -t 0.05 next_keys
+                case "$next_keys" in
+                    "[A") # --- 위 (Up): 이전 행으로 이동하되 파일이 있을 때까지 ---
+                        local start_w=$window_start
+                        while :; do
+                            window_start=$(( (window_start - 2 + V_TOTAL) % V_TOTAL + 1 ))
+                            local check_idx=$(( ((window_start + sticky_anchor - 1) % V_TOTAL) + 1 ))
+                            [[ $check_idx -le $N || $window_start -eq $start_w ]] && break
+                        done ;;
+                    "[B") # --- 아래 (Down): 다음 행으로 이동하되 파일이 있을 때까지 ---
+                        local start_w=$window_start
+                        while :; do
+                            window_start=$(( (window_start % V_TOTAL) + 1 ))
+                            local check_idx=$(( ((window_start + sticky_anchor - 1) % V_TOTAL) + 1 ))
+                            [[ $check_idx -le $N || $window_start -eq $start_w ]] && break
+                        done ;;
+                    "[C") # --- 오른쪽 (Right): 다음 열(PAGE_SIZE)로 워프 ---
+                        window_start=$(( (window_start + PAGE_SIZE - 1) % V_TOTAL + 1 ))
+                        local check_idx=$(( ((window_start + sticky_anchor - 1) % V_TOTAL) + 1 ))
+                        # 자석 보정: 해당 행에 파일이 없으면 가장 가까운 파일로
+                        if [[ $check_idx -gt $N && $N -gt 0 ]]; then
+                            for o in $(seq 0 $((PAGE_SIZE-1))); do
+                                local cv=$(( ((window_start + o - 1) % V_TOTAL) + 1 ))
+                                [[ $cv -le $N ]] && { sticky_anchor=$o; break; }
+                            done
+                        fi ;;
+                    "[D") # --- 왼쪽 (Left): 이전 열(PAGE_SIZE)로 워프 ---
+                        window_start=$(( (window_start - PAGE_SIZE - 1 + V_TOTAL) % V_TOTAL + 1 ))
+                        local check_idx=$(( ((window_start + sticky_anchor - 1) % V_TOTAL) + 1 ))
+                        if [[ $check_idx -gt $N && $N -gt 0 ]]; then
+                            for o in $(seq 0 $((PAGE_SIZE-1))); do
+                                local cv=$(( ((window_start + o - 1) % V_TOTAL) + 1 ))
+                                [[ $cv -le $N ]] && { sticky_anchor=$o; break; }
+                            done
+                        fi ;;
+                esac ;;
+            $'\t') 
+                local cur=$(( ((window_start + sticky_anchor - 1) % V_TOTAL) + 1 ))
+                [[ $cur -le $N ]] && filter="${CLEAN_NAMES[${MATCHED_IDX[$((cur-1))]}]}" ;;
+            $'\177'|$'\010') filter="${filter%?}"; window_start=1; sticky_anchor=0 ;;
+            "") # 엔터
+                local cur=$(( ((window_start + sticky_anchor - 1) % V_TOTAL) + 1 ))
+                if [[ $cur -le $N && $N -gt 0 ]]; then
+                    local target="${CLEAN_NAMES[${MATCHED_IDX[$((cur-1))]}]}"
+                    if [[ -d "$target" || -L "$target" ]]; then
+                        cd -P "$target"; filter=""; window_start=1; sticky_anchor=0; _vv_load_data
+                    elif [[ -e "$target" ]]; then
+                        tput cnorm; vim "$target"; tput civis; _vv_load_data
+                    fi
+                fi ;;
+            $'\022') _vv_load_data ;;
+            q) break ;;
+            *) filter+="$key"; window_start=1; sticky_anchor=0 ;;
+        esac
+        _vv_render "update"
+    done
+    echo -ne "\033[${MOVE_UP}A"; tput ed; tput cnorm; echo -e "${ESC_TIME}[vv 종료]${ESC_RESET} ${PWD}"
+}

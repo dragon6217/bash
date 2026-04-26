@@ -1,0 +1,24 @@
+local ESC_RESET="\e[0m"
+local ESC_BROWN="\e[38;5;137m"
+local ESC_TIME="\e[38;5;145m"
+
+# 색상 설정
+local ESC_RESET="\e[0m"
+local ESC_BROWN="\e[38;5;137m"
+local ESC_TIME="\e[38;5;145m"
+local ESC_HIGHLIGHT="\e[1;33m" # 노란색 강조
+
+
+N=1
+
+
+N=2
+[1,2,-]
+[]
+
+N=3
+[1,2,3]
+
+
+
+
